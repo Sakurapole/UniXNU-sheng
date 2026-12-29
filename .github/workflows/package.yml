@@ -55,6 +55,7 @@ on:
         default: ""
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
@@ -189,6 +190,18 @@ jobs:
           ref: ${{ steps.refs.outputs.uefi_ref }}
           path: uefi-sheng
           submodules: false
+
+      - name: Restore original installation seed
+        uses: actions/download-artifact@v4
+        with:
+          name: installation-seed-macos-16k
+          github-token: ${{ github.token }}
+          run-id: 52345496105
+          path: ${{ steps.refs.outputs.work_dir }}/runtime
+      - name: Verify installation seed
+        run: |
+          cd "${{ steps.refs.outputs.work_dir }}/runtime"
+          echo "797e2e31d79e6dac2ddefef3bad085074099740bdac04eede0e111887a1f18aa  data.dbr" | shasum -a 256 -c -
 
       - name: select Xcode
         run: |
