@@ -324,6 +324,165 @@ jobs:
               raise SystemExit('No saved seed. Supply the ORIGINAL seed for an existing installation, or select init_data for a FIRST installation')
           PY
 
+      - name: Exclude macOS-only display and ALS HID call sites from the iPadOS 27 static link
+        if: inputs.os == '27'
+        working-directory: device
+        run: |
+          git apply --whitespace=nowarn - <<'PATCH'
+          --- a/package/LegacyDisplayProbe.cpp
+          +++ b/package/LegacyDisplayProbe.cpp
+          @@ -24,7 +24,6 @@
+           extern "C" IOService *native_gop_presenter_create(void);
+           static IOService *pendingLegacyDisplay;
+           static IOService *activeGOPPresenter,*activeGOPNub;
+          -static IOService *activeExternalDisplay,*activeExternalNub;
+           // GPU hand-off presenter (fb-gpu=1, phase 4): lives beside the display driver, which offers it frames instead of copying them.
+           static IOService *gpuHandoffPresenter;
+           extern "C" bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
+          @@ -512,7 +511,6 @@
+               native_legacy_stage=1;void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+               if(!handle){native_legacy_display_checkpoint();return;}
+               native_legacy_display_static_init();
+          -    {unsigned dpLvl=0;if(PE_parse_boot_argn("dp",&dpLvl,sizeof dpLvl) && dpLvl>=3u && &sheng_external_display_static_init)sheng_external_display_static_init();}
+               native_gop_presenter_static_init();native_legacy_meta_status=OSMetaClass::postModLoad(handle);
+               if(native_legacy_meta_status){native_legacy_display_checkpoint();return;}
+               PE_Video video={};native_legacy_stage=2;
+          @@ -568,52 +566,7 @@
+           extern "C" void sheng_display_standby_probe(void) __attribute__((weak_import));
+           extern "C" void sheng_dp_probe(void) __attribute__((weak_import));
+           extern "C" int sheng_ext_display_attach(void) {
+          -    if (activeExternalDisplay) return 0;
+          -    if (!&sheng_external_display_allocate) return -1;
+          -    IOService *parent = IOService::getResourceService();
+          -    IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+          -    if (!parent || !dtParent) { OSSafeReleaseNULL(dtParent); return -2; }
+          -    IOService *extDisp = sheng_external_display_allocate();
+          -    IOService *extNub = new IOService;
+          -    int rc = -3;
+          -    if (extDisp && extNub && extDisp->init() && extNub->init()) {
+          -        extNub->setName("ShengExternalFramebuffer");
+          -        const char extType[] = "ext-display-subsystem";
+          -        OSData *extTypeData = OSData::withBytes(extType, sizeof(extType));
+          -        if (extNub->attach(parent) && extNub->start(parent)) {
+          -            bool extDt = false;
+          -            if (extTypeData && extNub->setProperty("device_type", extTypeData)) {
+          -                extNub->setProperty("external", kOSBooleanTrue);
+          -                extNub->setName("dispext0", gIODTPlane);
+          -                extDt = extNub->attachToParent(dtParent, gIODTPlane);
+          -            }
+          -            SInt32 extScore = 0;
+          -            bool extAttached = false, extStarted = false;
+          -            if (extDt && extDisp->probe(extNub, &extScore) == extDisp) {
+          -                extAttached = extDisp->attach(extNub);
+          -                if (extAttached) extStarted = extDisp->start(extNub);
+          -            }
+          -            if (extStarted) {
+          -                activeExternalDisplay = extDisp;
+          -                activeExternalNub = extNub;
+          -                extDisp = nullptr;
+          -                extNub = nullptr;
+          -                rc = 0;
+          -            } else {
+          -                IOLog("sheng ext: attach failed dt=%u att=%u\n", extDt ? 1u : 0u, extAttached ? 1u : 0u);
+          -                if (extAttached) extDisp->detach(extNub);
+          -                if (extDt) extNub->detachFromParent(dtParent, gIODTPlane);
+          -                extNub->stop(parent);
+          -                extNub->detach(parent);
+          -                rc = extDt ? (extAttached ? -6 : -5) : -4;
+          -            }
+          -        }
+          -        OSSafeReleaseNULL(extTypeData);
+          -    }
+          -    OSSafeReleaseNULL(extDisp);
+          -    OSSafeReleaseNULL(extNub);
+          -    OSSafeReleaseNULL(dtParent);
+          -    return rc;
+          +    return -1;
+           }
+           // IOKit's busy services while the registry is not quiet: the network configuration names interfaces only once IOKit is quiet (or after its
+           // 240 s limit), and the TimeSync clock manager waits for quiet too, so a service whose matching never ends holds up the network, TimeSync
+          --- a/package/ShengDp.cpp
+          +++ b/package/ShengDp.cpp
+          @@ -2091,16 +2091,6 @@
+               snap.pan_last_len = __atomic_load_n(&gPanLastLen, __ATOMIC_ACQUIRE);
+               snap.pan_last_res = __atomic_load_n(&gPanLastRes, __ATOMIC_ACQUIRE);
+               size_t pos = sheng_dp_format_status(out, capacity, &snap);
+          -    if (&sheng_ext_display_stats && pos + 1u < capacity) {
+          -        uint32_t e[12] = {};
+          -        sheng_ext_display_stats(e);
+          -        if (e[0] || e[5] || e[6] || e[11]) {
+          -            const int n = snprintf(out + pos, capacity - pos,
+          -                                   "ext conn=%u %ux%u@%u val=%u/%u(r%u) flip=%u/%u vsync=%u hp=%u\n",
+          -                                   e[0], e[1], e[2], e[3], e[5], e[6], e[7], e[8], e[9], e[10], e[11]);
+          -            if (n > 0) pos = (static_cast<size_t>(n) < capacity - pos) ? pos + static_cast<size_t>(n) : capacity - 1u;
+          -        }
+          -    }
+               if (st && pos + 1u < capacity) {
+                   const int n = haveRegs
+                       ? snprintf(out + pos, capacity - pos,
+          --- a/package/ShengAls.c
+          +++ b/package/ShengAls.c
+          @@ -246,12 +246,11 @@
+                   native_als_stats[6]++;
+                   native_als_stats[8] = (int32_t)mlux;
+           
+          -        if (&sheng_als_hid_report_lux) sheng_als_hid_report_lux(mlux);
+           
+                   int32_t target_16_16 = 0;
+                   const int update = sheng_als_ctrl_sample(&gAls.ctrl, mlux, now_ms(), &target_16_16);
+                   native_als_stats[9] = (int32_t)gAls.ctrl.smoothed_mnits;
+          -        const int hid_owned = (&sheng_als_hid_active && sheng_als_hid_active());
+          +        const int hid_owned = 0;
+                   if (update) {
+                       native_als_stats[10] = (int32_t)((uint32_t)target_16_16 >> 16);
+                       if (gAls.mode == 2u && !hid_owned && &sheng_backlight_set_als && gAls.ctrl.display_active) {
+          --- a/package/BootDiagExport.c
+          +++ b/package/BootDiagExport.c
+          @@ -497,14 +497,6 @@
+             if (&native_fastrpc_misses && native_fastrpc_misses[0]) {
+               static const char f_fmiss[] BDE_DC = "fastrpc-miss: %.191s\n";
+               int n = snprintf(text + at, cap - at, f_fmiss, native_fastrpc_misses);
+          -    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+          -  }
+          -  if (&native_als_hid_stats) {
+          -    static const char f_alshid[] BDE_DC =
+          -      "als-hid: st=%d in=%d tx=%d cp=%d ri=%d lux=%d us=%d\n";
+          -    const volatile int32_t *h = native_als_hid_stats;
+          -    int n = snprintf(text + at, cap - at, f_alshid,
+          -                     h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
+               if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+             }
+           #pragma clang diagnostic pop
+          @@ -1464,26 +1456,6 @@
+               const volatile uint32_t *d = native_legacy_direct;
+               DD_PUT(f_dir, d[0], d[1], d[2], d[3], d[4], d[0] ? d[5] / d[0] : 0, d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13]);
+             }
+          -  if (&native_legacy_video_store) {
+          -    static const char f_store[] BL_DC_STR =
+          -      "[video store] nv12=%llu p010=%llu inherit=%llu fail=%llu bytes=%llu total_us=%llu max_us=%llu stale=%llu\n";
+          -    unsigned long long store[8];
+          -    for (unsigned i = 0; i < 8; ++i)
+          -      store[i] = __atomic_load_n(&native_legacy_video_store[i], __ATOMIC_RELAXED);
+          -    DD_PUT(f_store, store[0], store[1], store[2], store[3], store[4], store[5], store[6], store[7]);
+          -  }
+          -  if (&native_legacy_plane_stats) {
+          -    static const char f_proposals[] BL_DC_STR =
+          -      "[planes in] update=%u/%u/%u/%u yuv=%u/%u/%u/%u accepted_yuv=%u rejected_yuv=%u reject=%u/%u/%u/%u detail=%u/%u/%u/%u/%u valid3=%u valid4=%u\n";
+          -    static const char f_effective[] BL_DC_STR =
+          -      "[planes out] dual=%u three_yuv=%u four_yuv=%u four_dual=%u desktop_pair_cursor=%u cursor=%u active=%x yuv=%x\n";
+          -    uint32_t p[28];
+          -    for (unsigned i = 0; i < 28; ++i)
+          -      p[i] = __atomic_load_n(&native_legacy_plane_stats[i], __ATOMIC_RELAXED);
+          -    DD_PUT(f_proposals, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11],
+          -           p[12], p[13], p[14], p[15], p[16], p[17], p[18], p[19], p[20]);
+          -    DD_PUT(f_effective, p[21], p[22], p[23], p[24], p[26], p[25] & 15u, (p[25] >> 4) & 15u, (p[25] >> 8) & 15u);
+          -  }
+             if (&native_legacy_swapstat) {
+               static const char f_sw[] BL_DC_STR =
+                 "[swap stats] validated=%u kicks=%u in_flight=%u not_ready=%u no_head=%u latch=%u fence_waits=%u copy=%u blank=%u flips=%u latches=%u retires=%u slow=%u longest=%uus max_depth=%u\n";
+          PATCH
+          git diff --stat
+
       - name: package
         working-directory: device
         env:
